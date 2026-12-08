@@ -1,4 +1,5 @@
 import {
+  BOT_AI,
   BOT_COLORS,
   CHAIN_MS,
   COLS,
@@ -130,9 +131,14 @@ export class GameEngine {
     this.entities = [this.player]
 
     const botCount = Math.min(2 + this.round, SPAWNS.length - 1)
-    const botSpeed = PLAYER_BASE_SPEED * Math.min(0.68 + 0.04 * this.round, 0.92)
-    const botBombs = Math.min(1 + Math.floor(this.round / 3), 3)
-    const botRange = Math.min(2 + Math.floor(this.round / 3), 4)
+    const botSpeed =
+      PLAYER_BASE_SPEED *
+      Math.min(BOT_AI.baseSpeedMult + BOT_AI.speedPerRound * this.round, BOT_AI.maxSpeedMult)
+    const botBombs = Math.min(1 + Math.floor(this.round / 3), BOT_AI.maxBombs)
+    const botRange = Math.min(
+      BOT_AI.baseRange + Math.floor(this.round / BOT_AI.rangePerRounds),
+      BOT_AI.maxRange,
+    )
 
     for (let i = 0; i < botCount; i++) {
       const [bx, by] = SPAWNS[i + 1]
@@ -774,8 +780,17 @@ export class GameEngine {
     if (others.length === 0) return null
     const start = this.nearestTile(b)
     return this.bfs(start, (t) => {
-      return others.every((o) => manhattan(t.tx, t.ty, o.tx, o.ty) >= 4)
+      return others.every((o) => manhattan(t.tx, t.ty, o.tx, o.ty) >= BOT_AI.spreadDistance)
     }, danger, true)
+  }
+
+  private neighborTiles(t: TilePos): TilePos[] {
+    return [
+      { tx: t.tx + 1, ty: t.ty },
+      { tx: t.tx - 1, ty: t.ty },
+      { tx: t.tx, ty: t.ty + 1 },
+      { tx: t.tx, ty: t.ty - 1 },
+    ]
   }
 
   /**
@@ -855,8 +870,19 @@ export class GameEngine {
     const pos = this.nearestTile(b)
     const danger = this.getDanger()
 
-    // 1. standing in danger -> flee to nearest permanently-safe tile
+    // 1. standing in danger -> flee
     if (danger[this.idx(pos.tx, pos.ty)] !== INF) {
+      // «паника»: иногда бот не строит оптимальный путь, а просто делает
+      // случайный шаг подальше от огня — и иногда погибает
+      if (Math.random() < BOT_AI.panicChance) {
+        const options = this.neighborTiles(pos).filter(
+          (t) => this.isWalkable(t.tx, t.ty) && danger[this.idx(t.tx, t.ty)] > 500,
+        )
+        if (options.length > 0) {
+          this.setBotPath(b, [options[Math.floor(Math.random() * options.length)]])
+          return
+        }
+      }
       const path = this.bfsEscape(b, danger)
       if (path && path.length > 0) {
         this.setBotPath(b, path)
@@ -866,16 +892,30 @@ export class GameEngine {
       return
     }
 
-    // 2. bomb opportunity — verify escape BEFORE placing the bomb
-    const adjacentSoft = this.hasSoftNeighbor(pos.tx, pos.ty)
+    // 2. бомба: цель — игрок, ближайший другой бот или мягкая стена.
+    // Боты НЕ щадят друг друга: если союзник в будущем взрыве — бомба всё равно ставится.
     const p = this.player
     const pTile = p.alive ? this.nearestTile(p) : null
     const distToPlayer = pTile ? manhattan(pos.tx, pos.ty, pTile.tx, pTile.ty) : 999
-    const wantHunt = pTile && distToPlayer <= 1 && Math.random() < 0.85
-    const wantDemolish = adjacentSoft && Math.random() < 0.6
-    const wantAmbush = pTile && distToPlayer <= 4 && Math.random() < 0.15
 
-    if (b.bombsActive < b.maxBombs && (wantHunt || wantDemolish || wantAmbush)) {
+    let foe: Entity | null = null
+    let foeDist = 999
+    for (const o of this.bots) {
+      if (!o.alive || o.id === b.id) continue
+      const t = this.nearestTile(o)
+      const d = manhattan(pos.tx, pos.ty, t.tx, t.ty)
+      if (d < foeDist) {
+        foeDist = d
+        foe = o
+      }
+    }
+
+    const wantHuntPlayer = pTile && distToPlayer <= 1 && Math.random() < BOT_AI.bombPlayerChance
+    const wantHuntBot = foe !== null && foeDist <= 2 && Math.random() < BOT_AI.bombBotChance
+    const wantDemolish = this.hasSoftNeighbor(pos.tx, pos.ty) && Math.random() < BOT_AI.demolishChance
+    const wantAmbush = pTile && distToPlayer <= 4 && Math.random() < BOT_AI.ambushChance
+
+    if (b.bombsActive < b.maxBombs && (wantHuntPlayer || wantHuntBot || wantDemolish || wantAmbush)) {
       const hypothetical: Bomb = {
         id: -1,
         tx: pos.tx,
@@ -890,30 +930,30 @@ export class GameEngine {
       }
       const dangerH = this.computeDanger(hypothetical)
       const escape = this.bfsEscape(b, dangerH)
-      // skip only when another bot is actually inside the future blast
-      const otherInBlast = this.bots.some((o) => {
-        if (!o.alive || o.id === b.id) return false
-        const ot = this.nearestTile(o)
-        return dangerH[this.idx(ot.tx, ot.ty)] !== INF
-      })
-      if (escape && !otherInBlast && this.tryPlaceBomb(b, false)) {
-        this.setBotPath(b, escape)
-        return
-      }
-      // blocked here (teammate in blast or no escape) — spread out instead
-      if (otherInBlast) {
-        const away = this.bfsSpread(b, danger)
-        if (away && away.length > 0) {
-          this.setBotPath(b, away)
+      // «бестолковость»: иногда бот ставит бомбу без проверенного выхода
+      // и гибнет в собственном взрыве (или вместе с жертвой)
+      if (escape || Math.random() < BOT_AI.recklessChance) {
+        if (this.tryPlaceBomb(b, false)) {
+          if (escape) this.setBotPath(b, escape)
           return
         }
       }
     }
 
-    // 3. choose a new target
+    // 3. choose a new target: nearest bot (often) or the player (now rarely)
     if (!b.moving && b.path.length === 0) {
       let path: TilePos[] | null = null
-      if (pTile && distToPlayer <= 6 && danger[this.idx(pTile.tx, pTile.ty)] === INF && Math.random() < 0.6) {
+      if (foe && foeDist <= BOT_AI.huntBotRange && Math.random() < BOT_AI.huntBotChance) {
+        const ft = this.nearestTile(foe)
+        path = this.bfs(pos, (t) => t.tx === ft.tx && t.ty === ft.ty, danger, true)
+      }
+      if (
+        !path &&
+        pTile &&
+        distToPlayer <= BOT_AI.huntPlayerRange &&
+        danger[this.idx(pTile.tx, pTile.ty)] === INF &&
+        Math.random() < BOT_AI.huntPlayerChance
+      ) {
         path = this.bfs(pos, (t) => t.tx === pTile.tx && t.ty === pTile.ty, danger, true)
       }
       if (!path) {
@@ -927,15 +967,9 @@ export class GameEngine {
         return
       }
       // wander
-      const dirs: [number, number][] = [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ]
-      const options = dirs
-        .map(([dx, dy]) => ({ tx: pos.tx + dx, ty: pos.ty + dy }))
-        .filter((t) => this.isWalkable(t.tx, t.ty) && danger[this.idx(t.tx, t.ty)] === INF)
+      const options = this.neighborTiles(pos).filter(
+        (t) => this.isWalkable(t.tx, t.ty) && danger[this.idx(t.tx, t.ty)] === INF,
+      )
       if (options.length > 0) {
         this.setBotPath(b, [options[Math.floor(Math.random() * options.length)]])
       }
@@ -948,7 +982,7 @@ export class GameEngine {
     if (b.moving && this.dangerCache) {
       const curSafe = this.dangerCache[this.idx(b.curTx, b.curTy)] === INF
       const tgtDanger = this.dangerCache[this.idx(b.tgtTx, b.tgtTy)]
-      if (tgtDanger !== INF && tgtDanger <= 350 && curSafe) {
+      if (tgtDanger !== INF && tgtDanger <= BOT_AI.reverseReactMs && curSafe) {
         const ttx = b.curTx
         const tty = b.curTy
         b.curTx = b.tgtTx
@@ -995,7 +1029,11 @@ export class GameEngine {
     for (const b of this.bots) {
       if (!b.alive) continue
       if (this.now >= b.nextDecision) {
-        b.nextDecision = this.now + Math.max(190, 330 - this.round * 18) + Math.random() * 80
+        const base = Math.max(
+          BOT_AI.thinkMin,
+          BOT_AI.thinkBase - this.round * BOT_AI.thinkDecayPerRound,
+        )
+        b.nextDecision = this.now + base + Math.random() * BOT_AI.thinkJitter
         this.botThink(b)
       }
       this.moveBot(b, dt)

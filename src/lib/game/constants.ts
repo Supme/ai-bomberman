@@ -42,6 +42,46 @@ export const SPAWNS: [number, number][] = [
 
 export const BOT_COLORS = ['#ef476f', '#c1121f', '#9d4edd', '#ff7b00', '#b5179e', '#e5383b']
 
+// ---------------------------------------------------------------- bot AI
+// Тумблеры сложности ботов: «глупее» = проще для игрока.
+// Боты охотятся и на других ботов, так что часть раундов заканчивается
+// из-за боя ботов между собой.
+export const BOT_AI = {
+  /** скорость бота как доля базовой скорости игрока */
+  baseSpeedMult: 0.6,
+  speedPerRound: 0.03,
+  maxSpeedMult: 0.8,
+  /** максимум одновременных бомб и дальность взрыва бота */
+  maxBombs: 2,
+  baseRange: 2,
+  rangePerRounds: 4,
+  maxRange: 3,
+  /** интервал «размышлений»: thinkBase - round*thinkDecayPerRound (не ниже thinkMin) + jitter */
+  thinkBase: 500,
+  thinkDecayPerRound: 15,
+  thinkMin: 320,
+  thinkJitter: 200,
+  /** шанс сбежать случайным шагом вместо оптимального пути (паника) */
+  panicChance: 0.25,
+  /** шанс поставить бомбу без проверенного выхода — бот может загнуться в своём взрыве */
+  recklessChance: 0.25,
+  /** атака игрока */
+  bombPlayerChance: 0.45, // игрок в соседней плитке
+  huntPlayerChance: 0.3, // преследовать игрока
+  huntPlayerRange: 4,
+  ambushChance: 0.05, // засада: игрок в пределах 4 плиток
+  /** атака ближайшего другого бота */
+  bombBotChance: 0.55, // бот в пределах 2 плиток
+  huntBotChance: 0.45, // преследовать бота
+  huntBotRange: 5,
+  /** ломать мягкие стены */
+  demolishChance: 0.5,
+  /** минимальная манхэттен-дистанция до других ботов при «разбегании» */
+  spreadDistance: 3,
+  /** задержка реакции, мс: сколько времени бот не замечает, что плитка-цель вот-вот взорвётся */
+  reverseReactMs: 250,
+}
+
 export const DIR_VEC: Record<Dir, [number, number]> = {
   up: [0, -1],
   down: [0, 1],
