@@ -1,0 +1,1080 @@
+     1→import {
+     2→  BOT_COLORS,
+     3→  CHAIN_MS,
+     4→  COLS,
+     5→  COUNTDOWN_MS,
+     6→  COUNTDOWN_STEP_MS,
+     7→  DIR_VEC,
+     8→  ENTITY_R,
+     9→  EXPLOSION_MS,
+    10→  FUSE_MS,
+    11→  MAX_BOMBS_CAP,
+    12→  MAX_LIVES_CAP,
+    13→  MAX_RANGE_CAP,
+    14→  MAX_SPEED_LEVEL,
+    15→  PLAYER_BASE_SPEED,
+    16→  ROUND_TIME,
+    17→  ROWS,
+    18→  SNEAKER_MS,
+    19→  SNEAKER_MULT,
+    20→  SPEED_PER_LEVEL,
+    21→  SPAWNS,
+    22→  TILE,
+    23→} from './constants'
+    24→import { generateLevel } from './level'
+    25→import type { Sfx } from './audio'
+    26→import type {
+    27→  Bomb,
+    28→  Cell,
+    29→  Dir,
+    30→  Entity,
+    31→  Explosion,
+    32→  HudState,
+    33→  Particle,
+    34→  PowerupType,
+    35→  RevealedPowerup,
+    36→  RoundEndResult,
+    37→  RoundOutcome,
+    38→  TilePos,
+    39→} from './types'
+    40→
+    41→const INF = Number.POSITIVE_INFINITY
+    42→
+    43→export interface EngineCallbacks {
+    44→  onHud: (h: HudState) => void
+    45→  onRoundEnd: (r: RoundEndResult) => void
+    46→}
+    47→
+    48→function manhattan(ax: number, ay: number, bx: number, by: number): number {
+    49→  return Math.abs(ax - bx) + Math.abs(ay - by)
+    50→}
+    51→
+    52→export class GameEngine {
+    53→  grid: Cell[][]
+    54→  bombs: Bomb[] = []
+    55→  explosions: Explosion[] = []
+    56→  powerups: RevealedPowerup[] = []
+    57→  particles: Particle[] = []
+    58→  entities: Entity[] = []
+    59→  player!: Entity
+    60→  phase: HudState['phase'] = 'countdown'
+    61→  paused = false
+    62→  now = 0
+    63→  round: number
+    64→  score: number
+    65→  lives: number
+    66→  timeLeft = ROUND_TIME
+    67→  speedLevel = 0
+    68→  shake = 0
+    69→  input: Record<Dir, boolean> = { up: false, down: false, left: false, right: false }
+    70→  wantBomb = false
+    71→
+    72→  private phaseStart = 0
+    73→  private nextId = 1
+    74→  private pendingEnd: { outcome: RoundOutcome; at: number } | null = null
+    75→  private dangerCache: number[] | null = null
+    76→  private lastHudKey = ''
+    77→  private lastTickSecond = -1
+    78→  private lastCountLabel = ''
+    79→  private cb: EngineCallbacks
+    80→  private sfx: Sfx
+    81→
+    82→  constructor(round: number, score: number, lives: number, sfx: Sfx, cb: EngineCallbacks) {
+    83→    this.round = round
+    84→    this.score = score
+    85→    this.lives = lives
+    86→    this.sfx = sfx
+    87→    this.cb = cb
+    88→    this.grid = generateLevel(round)
+    89→    this.spawnEntities()
+    90→    this.emitHud(true)
+    91→  }
+    92→
+    93→  // ---------------------------------------------------------------- entities
+    94→
+    95→  private tileCenter(t: number): number {
+    96→    return t * TILE + TILE / 2
+    97→  }
+    98→
+    99→  private makeEntity(isBot: boolean, tx: number, ty: number, color: string, id: number): Entity {
+   100→    return {
+   101→      id,
+   102→      isBot,
+   103→      x: this.tileCenter(tx),
+   104→      y: this.tileCenter(ty),
+   105→      speed: PLAYER_BASE_SPEED,
+   106→      alive: true,
+   107→      dyingAt: null,
+   108→      facing: 'down',
+   109→      maxBombs: 1,
+   110→      range: 2,
+   111→      boostUntil: 0,
+   112→      bombsActive: 0,
+   113→      passBombId: null,
+   114→      color,
+   115→      curTx: tx,
+   116→      curTy: ty,
+   117→      tgtTx: tx,
+   118→      tgtTy: ty,
+   119→      moving: false,
+   120→      nextDecision: 0,
+   121→      path: [],
+   122→      animT: 0,
+   123→    }
+   124→  }
+   125→
+   126→  private spawnEntities() {
+   127→    const [px, py] = SPAWNS[0]
+   128→    this.player = this.makeEntity(false, px, py, '#ffb703', this.nextId++)
+   129→    this.player.range = 2
+   130→    this.entities = [this.player]
+   131→
+   132→    const botCount = Math.min(2 + this.round, SPAWNS.length - 1)
+   133→    const botSpeed = PLAYER_BASE_SPEED * Math.min(0.68 + 0.04 * this.round, 0.92)
+   134→    const botBombs = Math.min(1 + Math.floor(this.round / 3), 3)
+   135→    const botRange = Math.min(2 + Math.floor(this.round / 3), 4)
+   136→
+   137→    for (let i = 0; i < botCount; i++) {
+   138→      const [bx, by] = SPAWNS[i + 1]
+   139→      const bot = this.makeEntity(true, bx, by, BOT_COLORS[i % BOT_COLORS.length], this.nextId++)
+   140→      bot.speed = botSpeed
+   141→      bot.maxBombs = botBombs
+   142→      bot.range = botRange
+   143→      bot.nextDecision = 300 + Math.random() * 400
+   144→      this.entities.push(bot)
+   145→    }
+   146→  }
+   147→
+   148→  private get bots(): Entity[] {
+   149→    return this.entities.slice(1)
+   150→  }
+   151→
+   152→  // ------------------------------------------------------------------ public
+   153→
+   154→  setInputDir(d: Dir, pressed: boolean) {
+   155→    this.input[d] = pressed
+   156→  }
+   157→
+   158→  clearInput() {
+   159→    this.input.up = this.input.down = this.input.left = this.input.right = false
+   160→  }
+   161→
+   162→  pressBomb() {
+   163→    this.wantBomb = true
+   164→  }
+   165→
+   166→  setPaused(p: boolean) {
+   167→    this.paused = p
+   168→    this.emitHud(true)
+   169→  }
+   170→
+   171→  // ------------------------------------------------------------------- loop
+   172→
+   173→  update(dtMs: number) {
+   174→    if (this.paused) return
+   175→    const dt = Math.min(dtMs, 50)
+   176→    this.now += dt
+   177→    this.shake = Math.max(0, this.shake - dt * 0.012)
+   178→
+   179→    if (this.phase === 'countdown') {
+   180→      const t = this.now - this.phaseStart
+   181→      const label = this.countLabelFor(t)
+   182→      if (label !== this.lastCountLabel) {
+   183→        this.lastCountLabel = label
+   184→        if (label === 'GO!') this.sfx.go()
+   185→        else this.sfx.count()
+   186→      }
+   187→      if (t >= COUNTDOWN_MS) {
+   188→        this.phase = 'playing'
+   189→        this.phaseStart = this.now
+   190→      }
+   191→      this.emitHud()
+   192→      return
+   193→    }
+   194→
+   195→    this.updateParticles(dt)
+   196→    this.explosions = this.explosions.filter((ex) => this.now - ex.bornAt < EXPLOSION_MS)
+   197→
+   198→    if (this.phase === 'ended') {
+   199→      this.emitHud()
+   200→      return
+   201→    }
+   202→
+   203→    // playing
+   204→    this.timeLeft = Math.max(0, this.timeLeft - dt / 1000)
+   205→    if (this.timeLeft <= 0) {
+   206→      this.endRound('timeup')
+   207→      return
+   208→    }
+   209→    const sec = Math.ceil(this.timeLeft)
+   210→    if (sec !== this.lastTickSecond) {
+   211→      this.lastTickSecond = sec
+   212→      if (sec <= 10) this.sfx.tick()
+   213→    }
+   214→
+   215→    this.handleBombInput()
+   216→    this.movePlayer(dt)
+   217→    this.updateBots(dt)
+   218→    this.updateBombs(dt)
+   219→    this.igniteBombsInActiveBlasts()
+   220→    this.checkPickups()
+   221→    this.checkDeaths()
+   222→    this.checkPendingEnd()
+   223→    this.emitHud()
+   224→  }
+   225→
+   226→  // ----------------------------------------------------------------- player
+   227→
+   228→  private speedOf(): number {
+   229→    const base = PLAYER_BASE_SPEED * (1 + SPEED_PER_LEVEL * this.speedLevel)
+   230→    // sneakers: temporary multiplier while the boost clock runs — never stacks
+   231→    return this.now < this.player.boostUntil ? base * SNEAKER_MULT : base
+   232→  }
+   233→
+   234→  private isBoosted(e: Entity): boolean {
+   235→    return e.alive && this.now < e.boostUntil
+   236→  }
+   237→
+   238→  private collides(x: number, y: number, ent: Entity): boolean {
+   239→    const r = ENTITY_R
+   240→    const minTx = Math.floor((x - r) / TILE)
+   241→    const maxTx = Math.floor((x + r) / TILE)
+   242→    const minTy = Math.floor((y - r) / TILE)
+   243→    const maxTy = Math.floor((y + r) / TILE)
+   244→    for (let ty = minTy; ty <= maxTy; ty++) {
+   245→      for (let tx = minTx; tx <= maxTx; tx++) {
+   246→        if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return true
+   247→        if (this.grid[ty][tx].type !== 'floor') return true
+   248→        const b = this.bombAt(tx, ty)
+   249→        // a bomb is solid unless we already overlap its tile — a bomb
+   250→        // placed under us must not trap us, we can always walk off it
+   251→        if (b && b.id !== ent.passBombId && !this.boxOverlapsTile(ent, tx, ty)) return true
+   252→      }
+   253→    }
+   254→    return false
+   255→  }
+   256→
+   257→  private boxOverlapsTile(ent: Entity, tx: number, ty: number): boolean {
+   258→    const r = ENTITY_R
+   259→    return (
+   260→      ent.x - r < (tx + 1) * TILE &&
+   261→      ent.x + r > tx * TILE &&
+   262→      ent.y - r < (ty + 1) * TILE &&
+   263→      ent.y + r > ty * TILE
+   264→    )
+   265→  }
+   266→
+   267→  private clearPassBombIfNeeded(ent: Entity) {
+   268→    if (ent.passBombId === null) return
+   269→    const b = this.bombs.find((x) => x.id === ent.passBombId)
+   270→    if (!b) {
+   271→      ent.passBombId = null
+   272→      return
+   273→    }
+   274→    if (!this.boxOverlapsTile(ent, b.tx, b.ty)) ent.passBombId = null
+   275→  }
+   276→
+   277→  private movePlayer(dt: number) {
+   278→    const p = this.player
+   279→    if (!p.alive) return
+   280→    const rawDx = (this.input.right ? 1 : 0) - (this.input.left ? 1 : 0)
+   281→    const rawDy = (this.input.down ? 1 : 0) - (this.input.up ? 1 : 0)
+   282→    let dx = rawDx
+   283→    let dy = rawDy
+   284→    if (dx !== 0 && dy !== 0) {
+   285→      dx *= Math.SQRT1_2
+   286→      dy *= Math.SQRT1_2
+   287→    }
+   288→    const sp = this.speedOf() * (dt / 1000)
+   289→    let assisted = false
+   290→
+   291→    // axis movement with corner assist ("дохождение")
+   292→    if (dx !== 0) {
+   293→      const free = this.moveAxis(p, 'x', dx, sp, rawDy)
+   294→      if (free) {
+   295→        if (rawDy === 0) assisted = this.pullToCenter(p, 'y', sp) || assisted
+   296→      } else {
+   297→        assisted = true
+   298→      }
+   299→    }
+   300→    if (dy !== 0) {
+   301→      const free = this.moveAxis(p, 'y', dy, sp, rawDx)
+   302→      if (free) {
+   303→        if (rawDx === 0) assisted = this.pullToCenter(p, 'x', sp) || assisted
+   304→      } else {
+   305→        assisted = true
+   306→      }
+   307→    }
+   308→    // idle: settle to the nearest tile centre so the next turn is clean
+   309→    if (rawDx === 0 && rawDy === 0) {
+   310→      assisted = this.pullToCenter(p, 'x', sp) || assisted
+   311→      assisted = this.pullToCenter(p, 'y', sp) || assisted
+   312→    }
+   313→
+   314→    p.moving = dx !== 0 || dy !== 0 || assisted
+   315→    if (p.moving) {
+   316→      p.animT += dt
+   317→      if (Math.abs(dx) > Math.abs(dy)) p.facing = dx > 0 ? 'right' : 'left'
+   318→      else if (dy !== 0) p.facing = dy > 0 ? 'down' : 'up'
+   319→      // sneakers: speed dust kicked up behind the runner
+   320→      if (this.isBoosted(p) && Math.random() < 0.65) {
+   321→        const back = p.facing
+   322→        const [bx, by] = DIR_VEC[back]
+   323→        this.particles.push({
+   324→          x: p.x - bx * ENTITY_R * 0.7 + (Math.random() - 0.5) * 8,
+   325→          y: p.y + ENTITY_R * 0.75 - by * 4,
+   326→          vx: -bx * (30 + Math.random() * 50),
+   327→          vy: -(10 + Math.random() * 30),
+   328→          life: 260 + Math.random() * 160,
+   329→          maxLife: 420,
+   330→          size: 2 + Math.random() * 2.5,
+   331→          color: Math.random() < 0.5 ? '#4ade80' : '#a7f3d0',
+   332→          gravity: 120,
+   333→        })
+   334→      }
+   335→    }
+   336→    this.clearPassBombIfNeeded(p)
+   337→  }
+   338→
+   339→  private cellPassable(tx: number, ty: number, ent: Entity): boolean {
+   340→    if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return false
+   341→    if (this.grid[ty][tx].type !== 'floor') return false
+   342→    const b = this.bombAt(tx, ty)
+   343→    return !b || b.id === ent.passBombId
+   344→  }
+   345→
+   346→  /**
+   347→   * Move along one axis. If blocked, apply corner assist: slide
+   348→   * perpendicular toward the nearest corridor centre line (±1 tile)
+   349→   * that unblocks movement in the wanted direction. `perpDir` is the
+   350→   * player's held perpendicular input (-1/0/1) — assist never slides
+   351→   * against it, so it can't fight the player's steering.
+   352→   */
+   353→  private moveAxis(p: Entity, axis: 'x' | 'y', dir: number, sp: number, perpDir: number): boolean {
+   354→    const step = dir * sp
+   355→    const tryX = axis === 'x' ? p.x + step : p.x
+   356→    const tryY = axis === 'y' ? p.y + step : p.y
+   357→    if (!this.collides(tryX, tryY, p)) {
+   358→      p.x = tryX
+   359→      p.y = tryY
+   360→      return true
+   361→    }
+   362→
+   363→    const perp: 'x' | 'y' = axis === 'x' ? 'y' : 'x'
+   364→    const aheadCoord = (axis === 'x' ? p.x : p.y) + dir * (ENTITY_R + 1)
+   365→    const aheadTile = Math.floor(aheadCoord / TILE)
+   366→    const perpCoord = perp === 'x' ? p.x : p.y
+   367→    const curTile = Math.floor(perpCoord / TILE)
+   368→
+   369→    const candidates = [curTile, curTile - 1, curTile + 1].sort(
+   370→      (a, b) =>
+   371→        Math.abs(a * TILE + TILE / 2 - perpCoord) -
+   372→        Math.abs(b * TILE + TILE / 2 - perpCoord),
+   373→    )
+   374→
+   375→    for (const t of candidates) {
+   376→      const center = t * TILE + TILE / 2
+   377→      const delta = center - perpCoord
+   378→      if (Math.abs(delta) < 0.5) continue // aligned already — the block is real
+   379→      if (perpDir !== 0 && Math.sign(delta) !== perpDir) continue // never fight held input
+   380→      // the cell we are heading for, at the candidate corridor, must be passable
+   381→      const cx = axis === 'x' ? aheadTile : t
+   382→      const cy = axis === 'x' ? t : aheadTile
+   383→      if (!this.cellPassable(cx, cy, p)) continue
+   384→      // slide toward the candidate centre (collision-checked)
+   385→      const slide = Math.sign(delta) * Math.min(sp, Math.abs(delta))
+   386→      const sx = perp === 'x' ? p.x + slide : p.x
+   387→      const sy = perp === 'y' ? p.y + slide : p.y
+   388→      if (this.collides(sx, sy, p)) continue
+   389→      p.x = sx
+   390→      p.y = sy
+   391→      // after the slide, advance along the main axis if we can
+   392→      const ax = axis === 'x' ? p.x + step : p.x
+   393→      const ay = axis === 'y' ? p.y + step : p.y
+   394→      if (!this.collides(ax, ay, p)) {
+   395→        p.x = ax
+   396→        p.y = ay
+   397→      }
+   398→      return false
+   399→    }
+   400→    return false
+   401→  }
+   402→
+   403→  /** Gentle collision-checked pull toward the corridor centre line. */
+   404→  private pullToCenter(p: Entity, axis: 'x' | 'y', sp: number): boolean {
+   405→    const coord = axis === 'x' ? p.x : p.y
+   406→    const t = Math.floor(coord / TILE)
+   407→    const center = t * TILE + TILE / 2
+   408→    const delta = center - coord
+   409→    if (Math.abs(delta) < 0.5) return false
+   410→    const step = Math.sign(delta) * Math.min(sp, Math.abs(delta))
+   411→    const nx = axis === 'x' ? p.x + step : p.x
+   412→    const ny = axis === 'y' ? p.y + step : p.y
+   413→    if (this.collides(nx, ny, p)) return false
+   414→    p.x = nx
+   415→    p.y = ny
+   416→    return true
+   417→  }
+   418→
+   419→  private handleBombInput() {
+   420→    if (!this.wantBomb) return
+   421→    this.wantBomb = false
+   422→    this.tryPlaceBomb(this.player, true)
+   423→  }
+   424→
+   425→  private tryPlaceBomb(ent: Entity, isPlayer: boolean): boolean {
+   426→    if (!ent.alive || this.phase !== 'playing') return false
+   427→    if (ent.bombsActive >= ent.maxBombs) return false
+   428→    const tx = Math.floor(ent.x / TILE)
+   429→    const ty = Math.floor(ent.y / TILE)
+   430→    if (this.grid[ty][tx].type !== 'floor') return false
+   431→    if (this.bombAt(tx, ty)) return false
+   432→    const bomb: Bomb = {
+   433→      id: this.nextId++,
+   434→      tx,
+   435→      ty,
+   436→      fuse: FUSE_MS,
+   437→      range: ent.range,
+   438→      ownerIsPlayer: isPlayer,
+   439→      ownerId: ent.id,
+   440→      spawnX: ent.x,
+   441→      spawnY: ent.y,
+   442→      bornAt: this.now,
+   443→    }
+   444→    this.bombs.push(bomb)
+   445→    ent.bombsActive++
+   446→    ent.passBombId = bomb.id
+   447→    this.dangerCache = null
+   448→    this.sfx.place()
+   449→    return true
+   450→  }
+   451→
+   452→  // ------------------------------------------------------------------ bombs
+   453→
+   454→  bombAt(tx: number, ty: number): Bomb | undefined {
+   455→    return this.bombs.find((b) => b.tx === tx && b.ty === ty)
+   456→  }
+   457→
+   458→  private updateBombs(dt: number) {
+   459→    const toExplode: Bomb[] = []
+   460→    for (const b of this.bombs) {
+   461→      b.fuse -= dt
+   462→      if (b.fuse <= 0) toExplode.push(b)
+   463→    }
+   464→    for (const b of toExplode) {
+   465→      if (this.bombs.some((x) => x.id === b.id)) this.explode(b)
+   466→    }
+   467→  }
+   468→
+   469→  private explode(b: Bomb) {
+   470→    this.bombs = this.bombs.filter((x) => x.id !== b.id)
+   471→    const owner = this.entities.find((e) => e.id === b.ownerId)
+   472→    if (owner) owner.bombsActive = Math.max(0, owner.bombsActive - 1)
+   473→
+   474→    const cells: TilePos[] = [{ tx: b.tx, ty: b.ty }]
+   475→    const dirs: [number, number][] = [
+   476→      [1, 0],
+   477→      [-1, 0],
+   478→      [0, 1],
+   479→      [0, -1],
+   480→    ]
+   481→    for (const [dx, dy] of dirs) {
+   482→      for (let i = 1; i <= b.range; i++) {
+   483→        const tx = b.tx + dx * i
+   484→        const ty = b.ty + dy * i
+   485→        if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) break
+   486→        const cell = this.grid[ty][tx]
+   487→        if (cell.type === 'hard') break
+   488→        if (cell.type === 'soft') {
+   489→          cell.type = 'floor'
+   490→          this.spawnDebris(tx, ty)
+   491→          if (cell.powerup) {
+   492→            this.powerups.push({ tx, ty, type: cell.powerup, bornAt: this.now })
+   493→            cell.powerup = null
+   494→          }
+   495→          if (b.ownerIsPlayer) this.score += 10
+   496→          // на всякий случай: бомба, оказавшаяся в разрушаемой клетке, тоже поджигается
+   497→          const trapped = this.bombAt(tx, ty)
+   498→          if (trapped && trapped.id !== b.id) trapped.fuse = Math.min(trapped.fuse, CHAIN_MS)
+   499→          cells.push({ tx, ty })
+   500→          break
+   501→        }
+   502→        const other = this.bombAt(tx, ty)
+   503→        if (other && other.id !== b.id) other.fuse = Math.min(other.fuse, CHAIN_MS)
+   504→        cells.push({ tx, ty })
+   505→        if (other) break
+   506→      }
+   507→    }
+   508→
+   509→    this.explosions.push({
+   510→      id: this.nextId++,
+   511→      cells,
+   512→      bornAt: this.now,
+   513→      ownerIsPlayer: b.ownerIsPlayer,
+   514→    })
+   515→    this.dangerCache = null
+   516→    this.shake = Math.min(14, this.shake + 4 + b.range * 0.7)
+   517→    this.sfx.explosion()
+   518→  }
+   519→
+   520→  // --------------------------------------------------------------- pickups
+   521→
+   522→  /**
+   523→   * Любая бомба, оказавшаяся в живом взрыве, детонирует (цепная реакция).
+   524→   * Покрывает и бомбы, подожжённые лучом в момент детонации, и бомбы,
+   525→   * появившиеся в зоне активного взрыва ПОСЛЕ него (например, поставленные ботом).
+   526→   */
+   527→  private igniteBombsInActiveBlasts() {
+   528→    for (const ex of this.explosions) {
+   529→      for (const { tx, ty } of ex.cells) {
+   530→        const b = this.bombAt(tx, ty)
+   531→        if (b) b.fuse = Math.min(b.fuse, CHAIN_MS)
+   532→      }
+   533→    }
+   534→  }
+   535→
+   536→  private checkPickups() {
+   537→    const p = this.player
+   538→    if (!p.alive) return
+   539→    const tx = Math.floor(p.x / TILE)
+   540→    const ty = Math.floor(p.y / TILE)
+   541→    const idx = this.powerups.findIndex((u) => u.tx === tx && u.ty === ty)
+   542→    if (idx < 0) return
+   543→    const u = this.powerups.splice(idx, 1)[0]
+   544→    this.applyPowerup(u.type)
+   545→    this.score += 50
+   546→    this.sfx.pickup()
+   547→  }
+   548→
+   549→  private applyPowerup(type: PowerupType) {
+   550→    switch (type) {
+   551→      case 'bomb':
+   552→        this.player.maxBombs = Math.min(this.player.maxBombs + 1, MAX_BOMBS_CAP)
+   553→        break
+   554→      case 'flame':
+   555→        this.player.range = Math.min(this.player.range + 1, MAX_RANGE_CAP)
+   556→        break
+   557→      case 'speed':
+   558→        this.speedLevel = Math.min(this.speedLevel + 1, MAX_SPEED_LEVEL)
+   559→        break
+   560→      case 'sneakers':
+   561→        // «кроссовки-скороходы»: refresh the boost timer — several sneakers
+   562→        // never give an additional speed multiplier, they just extend it
+   563→        this.player.boostUntil = this.now + SNEAKER_MS
+   564→        this.sfx.boost()
+   565→        break
+   566→      case 'life':
+   567→        this.lives = Math.min(this.lives + 1, MAX_LIVES_CAP)
+   568→        break
+   569→    }
+   570→  }
+   571→
+   572→  // ----------------------------------------------------------------- deaths
+   573→
+   574→  private kill(e: Entity, byPlayer: boolean) {
+   575→    e.alive = false
+   576→    e.dyingAt = this.now
+   577→    e.path = []
+   578→    e.moving = false
+   579→    if (e.isBot) {
+   580→      if (byPlayer) this.score += 100
+   581→      this.shake = Math.min(14, this.shake + 3)
+   582→    }
+   583→    this.sfx.death()
+   584→  }
+   585→
+   586→  private checkDeaths() {
+   587→    const active: { tx: number; ty: number; byPlayer: boolean }[] = []
+   588→    for (const ex of this.explosions) {
+   589→      for (const c of ex.cells) active.push({ ...c, byPlayer: ex.ownerIsPlayer })
+   590→    }
+   591→    if (active.length === 0) return
+   592→    for (const e of this.entities) {
+   593→      if (!e.alive) continue
+   594→      for (const c of active) {
+   595→        const cx = this.tileCenter(c.tx)
+   596→        const cy = this.tileCenter(c.ty)
+   597→        if (Math.hypot(e.x - cx, e.y - cy) < TILE * 0.6) {
+   598→          this.kill(e, c.byPlayer)
+   599→          break
+   600→        }
+   601→      }
+   602→    }
+   603→  }
+   604→
+   605→  private checkPendingEnd() {
+   606→    if (!this.pendingEnd) {
+   607→      if (!this.player.alive) {
+   608→        this.pendingEnd = { outcome: 'death', at: this.now + 1400 }
+   609→      } else if (this.bots.every((b) => !b.alive)) {
+   610→        this.pendingEnd = { outcome: 'clear', at: this.now + 1000 }
+   611→      }
+   612→      return
+   613→    }
+   614→    if (this.now >= this.pendingEnd.at) this.endRound(this.pendingEnd.outcome)
+   615→  }
+   616→
+   617→  private endRound(outcome: RoundOutcome) {
+   618→    this.phase = 'ended'
+   619→    let livesAfter = this.lives
+   620→    if (outcome === 'clear') {
+   621→      this.score += 200 + Math.floor(this.timeLeft) * 3
+   622→      this.sfx.win()
+   623→    } else {
+   624→      livesAfter = this.lives - 1
+   625→      this.lives = livesAfter
+   626→    }
+   627→    this.pendingEnd = null
+   628→    this.cb.onRoundEnd({ outcome, score: this.score, livesAfter, round: this.round })
+   629→    this.emitHud(true)
+   630→  }
+   631→
+   632→  // ------------------------------------------------------------------- bots
+   633→
+   634→  private idx(tx: number, ty: number): number {
+   635→    return ty * COLS + tx
+   636→  }
+   637→
+   638→  /** Danger map cached per frame; invalidated on bomb placement/explosion. */
+   639→  private getDanger(): number[] {
+   640→    if (!this.dangerCache) this.dangerCache = this.computeDanger()
+   641→    return this.dangerCache
+   642→  }
+   643→
+   644→  private nearestTile(e: Entity): TilePos {
+   645→    return {
+   646→      tx: Math.max(0, Math.min(COLS - 1, Math.round((e.x - TILE / 2) / TILE))),
+   647→      ty: Math.max(0, Math.min(ROWS - 1, Math.round((e.y - TILE / 2) / TILE))),
+   648→    }
+   649→  }
+   650→
+   651→  private isWalkable(tx: number, ty: number): boolean {
+   652→    if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return false
+   653→    if (this.grid[ty][tx].type !== 'floor') return false
+   654→    return !this.bombAt(tx, ty)
+   655→  }
+   656→
+   657→  private hasSoftNeighbor(tx: number, ty: number): boolean {
+   658→    const dirs: [number, number][] = [
+   659→      [1, 0],
+   660→      [-1, 0],
+   661→      [0, 1],
+   662→      [0, -1],
+   663→    ]
+   664→    for (const [dx, dy] of dirs) {
+   665→      const x = tx + dx
+   666→      const y = ty + dy
+   667→      if (x < 0 || y < 0 || x >= COLS || y >= ROWS) continue
+   668→      if (this.grid[y][x].type === 'soft') return true
+   669→    }
+   670→    return false
+   671→  }
+   672→
+   673→  /**
+   674→   * ETA danger map: for each tile, time in ms until an explosion covers it
+   675→   * (0 = exploding now, INF = safe).
+   676→   */
+   677→  private computeDanger(extra?: Bomb): number[] {
+   678→    const danger = new Array<number>(COLS * ROWS).fill(INF)
+   679→    for (const ex of this.explosions) {
+   680→      for (const c of ex.cells) danger[this.idx(c.tx, c.ty)] = 0
+   681→    }
+   682→    const bombs = extra ? [...this.bombs, extra] : [...this.bombs]
+   683→    const dirs: [number, number][] = [
+   684→      [1, 0],
+   685→      [-1, 0],
+   686→      [0, 1],
+   687→      [0, -1],
+   688→    ]
+   689→    for (let iter = 0; iter < 4; iter++) {
+   690→      let changed = false
+   691→      for (const b of bombs) {
+   692→        const bi = this.idx(b.tx, b.ty)
+   693→        const eta = Math.min(b.fuse, danger[bi])
+   694→        if (eta < danger[bi]) {
+   695→          danger[bi] = eta
+   696→          changed = true
+   697→        }
+   698→        if (eta === INF) continue
+   699→        for (const [dx, dy] of dirs) {
+   700→          for (let i = 1; i <= b.range; i++) {
+   701→            const tx = b.tx + dx * i
+   702→            const ty = b.ty + dy * i
+   703→            if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) break
+   704→            const cell = this.grid[ty][tx]
+   705→            if (cell.type === 'hard') break
+   706→            const ti = this.idx(tx, ty)
+   707→            if (eta < danger[ti]) {
+   708→              danger[ti] = eta
+   709→              changed = true
+   710→            }
+   711→            if (cell.type === 'soft') break
+   712→            if (this.bombAt(tx, ty)) break
+   713→          }
+   714→        }
+   715→      }
+   716→      if (!changed) break
+   717→    }
+   718→    return danger
+   719→  }
+   720→
+   721→  /** BFS over walkable tiles; safeOnly tiles must be outside the danger map. */
+   722→  private bfs(
+   723→    start: TilePos,
+   724→    isGoal: (t: TilePos) => boolean,
+   725→    danger: number[],
+   726→    safeOnly: boolean,
+   727→  ): TilePos[] | null {
+   728→    const startKey = this.idx(start.tx, start.ty)
+   729→    const parent = new Map<number, number>()
+   730→    const queue: TilePos[] = [start]
+   731→    parent.set(startKey, -1)
+   732→    let head = 0
+   733→    while (head < queue.length) {
+   734→      const cur = queue[head++]
+   735→      const curKey = this.idx(cur.tx, cur.ty)
+   736→      if (!(cur.tx === start.tx && cur.ty === start.ty) && isGoal(cur)) {
+   737→        // reconstruct
+   738→        const path: TilePos[] = []
+   739→        let k = curKey
+   740→        while (k !== startKey && k !== -1) {
+   741→          path.push({ tx: k % COLS, ty: Math.floor(k / COLS) })
+   742→          k = parent.get(k) ?? -1
+   743→        }
+   744→        path.reverse()
+   745→        return path
+   746→      }
+   747→      const dirs: [number, number][] = [
+   748→        [1, 0],
+   749→        [-1, 0],
+   750→        [0, 1],
+   751→        [0, -1],
+   752→      ]
+   753→      for (const [dx, dy] of dirs) {
+   754→        const nx = cur.tx + dx
+   755→        const ny = cur.ty + dy
+   756→        if (!this.isWalkable(nx, ny)) continue
+   757→        const nk = this.idx(nx, ny)
+   758→        if (parent.has(nk)) continue
+   759→        if (safeOnly && danger[nk] !== INF) continue
+   760→        parent.set(nk, curKey)
+   761→        queue.push({ tx: nx, ty: ny })
+   762→      }
+   763→    }
+   764→    return null
+   765→  }
+   766→
+   767→  private bfsToSafe(start: TilePos, danger: number[]): TilePos[] | null {
+   768→    return this.bfs(start, () => true, danger, true)
+   769→  }
+   770→
+   771→  /** Walk to the nearest tile that keeps some distance from every other bot. */
+   772→  private bfsSpread(b: Entity, danger: number[]): TilePos[] | null {
+   773→    const others = this.bots.filter((o) => o.alive && o.id !== b.id).map((o) => this.nearestTile(o))
+   774→    if (others.length === 0) return null
+   775→    const start = this.nearestTile(b)
+   776→    return this.bfs(start, (t) => {
+   777→      return others.every((o) => manhattan(t.tx, t.ty, o.tx, o.ty) >= 4)
+   778→    }, danger, true)
+   779→  }
+   780→
+   781→  /**
+   782→   * Escape BFS that is aware of arrival times: tiles inside a FUTURE blast may be
+   783→   * crossed if the bot will be gone before detonation (with a safety margin).
+   784→   * The goal must be a permanently safe tile (danger === INF).
+   785→   */
+   786→  private bfsEscape(b: Entity, danger: number[]): TilePos[] | null {
+   787→    const start = this.nearestTile(b)
+   788→    const msPerTile = (TILE / b.speed) * 1000
+   789→    const startKey = this.idx(start.tx, start.ty)
+   790→    const parent = new Map<number, number>()
+   791→    const steps = new Map<number, number>()
+   792→    const queue: TilePos[] = [start]
+   793→    parent.set(startKey, -1)
+   794→    steps.set(startKey, 0)
+   795→    let head = 0
+   796→    const dirs: [number, number][] = [
+   797→      [1, 0],
+   798→      [-1, 0],
+   799→      [0, 1],
+   800→      [0, -1],
+   801→    ]
+   802→    while (head < queue.length) {
+   803→      const cur = queue[head++]
+   804→      const curKey = this.idx(cur.tx, cur.ty)
+   805→      const curSteps = steps.get(curKey) ?? 0
+   806→      if (curSteps > 0 && danger[curKey] === INF) {
+   807→        const path: TilePos[] = []
+   808→        let k = curKey
+   809→        while (k !== startKey && k !== -1) {
+   810→          path.push({ tx: k % COLS, ty: Math.floor(k / COLS) })
+   811→          k = parent.get(k) ?? -1
+   812→        }
+   813→        path.reverse()
+   814→        return path
+   815→      }
+   816→      for (const [dx, dy] of dirs) {
+   817→        const nx = cur.tx + dx
+   818→        const ny = cur.ty + dy
+   819→        if (!this.isWalkable(nx, ny)) continue
+   820→        const nk = this.idx(nx, ny)
+   821→        if (parent.has(nk)) continue
+   822→        const arrival = (curSteps + 1) * msPerTile
+   823→        const d = danger[nk]
+   824→        if (d !== INF && d < arrival + 260) continue // would explode on us
+   825→        parent.set(nk, curKey)
+   826→        steps.set(nk, curSteps + 1)
+   827→        queue.push({ tx: nx, ty: ny })
+   828→      }
+   829→    }
+   830→    return null
+   831→  }
+   832→
+   833→  private setBotPath(b: Entity, path: TilePos[]) {
+   834→    b.path = path
+   835→    this.stepBot(b)
+   836→  }
+   837→
+   838→  private stepBot(b: Entity) {
+   839→    if (b.moving || !b.alive) return
+   840→    while (b.path.length > 0) {
+   841→      const step = b.path[0]
+   842→      if (!this.isWalkable(step.tx, step.ty)) {
+   843→        b.path = []
+   844→        return
+   845→      }
+   846→      b.path.shift()
+   847→      b.tgtTx = step.tx
+   848→      b.tgtTy = step.ty
+   849→      b.moving = true
+   850→      return
+   851→    }
+   852→  }
+   853→
+   854→  private botThink(b: Entity) {
+   855→    const pos = this.nearestTile(b)
+   856→    const danger = this.getDanger()
+   857→
+   858→    // 1. standing in danger -> flee to nearest permanently-safe tile
+   859→    if (danger[this.idx(pos.tx, pos.ty)] !== INF) {
+   860→      const path = this.bfsEscape(b, danger)
+   861→      if (path && path.length > 0) {
+   862→        this.setBotPath(b, path)
+   863→        return
+   864→      }
+   865→      b.path = []
+   866→      return
+   867→    }
+   868→
+   869→    // 2. bomb opportunity — verify escape BEFORE placing the bomb
+   870→    const adjacentSoft = this.hasSoftNeighbor(pos.tx, pos.ty)
+   871→    const p = this.player
+   872→    const pTile = p.alive ? this.nearestTile(p) : null
+   873→    const distToPlayer = pTile ? manhattan(pos.tx, pos.ty, pTile.tx, pTile.ty) : 999
+   874→    const wantHunt = pTile && distToPlayer <= 1 && Math.random() < 0.85
+   875→    const wantDemolish = adjacentSoft && Math.random() < 0.6
+   876→    const wantAmbush = pTile && distToPlayer <= 4 && Math.random() < 0.15
+   877→
+   878→    if (b.bombsActive < b.maxBombs && (wantHunt || wantDemolish || wantAmbush)) {
+   879→      const hypothetical: Bomb = {
+   880→        id: -1,
+   881→        tx: pos.tx,
+   882→        ty: pos.ty,
+   883→        fuse: FUSE_MS,
+   884→        range: b.range,
+   885→        ownerIsPlayer: false,
+   886→        ownerId: b.id,
+   887→        spawnX: this.tileCenter(pos.tx),
+   888→        spawnY: this.tileCenter(pos.ty),
+   889→        bornAt: this.now,
+   890→      }
+   891→      const dangerH = this.computeDanger(hypothetical)
+   892→      const escape = this.bfsEscape(b, dangerH)
+   893→      // skip only when another bot is actually inside the future blast
+   894→      const otherInBlast = this.bots.some((o) => {
+   895→        if (!o.alive || o.id === b.id) return false
+   896→        const ot = this.nearestTile(o)
+   897→        return dangerH[this.idx(ot.tx, ot.ty)] !== INF
+   898→      })
+   899→      if (escape && !otherInBlast && this.tryPlaceBomb(b, false)) {
+   900→        this.setBotPath(b, escape)
+   901→        return
+   902→      }
+   903→      // blocked here (teammate in blast or no escape) — spread out instead
+   904→      if (otherInBlast) {
+   905→        const away = this.bfsSpread(b, danger)
+   906→        if (away && away.length > 0) {
+   907→          this.setBotPath(b, away)
+   908→          return
+   909→        }
+   910→      }
+   911→    }
+   912→
+   913→    // 3. choose a new target
+   914→    if (!b.moving && b.path.length === 0) {
+   915→      let path: TilePos[] | null = null
+   916→      if (pTile && distToPlayer <= 6 && danger[this.idx(pTile.tx, pTile.ty)] === INF && Math.random() < 0.6) {
+   917→        path = this.bfs(pos, (t) => t.tx === pTile.tx && t.ty === pTile.ty, danger, true)
+   918→      }
+   919→      if (!path) {
+   920→        path = this.bfs(pos, (t) => this.hasSoftNeighbor(t.tx, t.ty), danger, true)
+   921→      }
+   922→      if (!path) {
+   923→        path = this.bfsSpread(b, danger)
+   924→      }
+   925→      if (path && path.length > 0) {
+   926→        this.setBotPath(b, path)
+   927→        return
+   928→      }
+   929→      // wander
+   930→      const dirs: [number, number][] = [
+   931→        [1, 0],
+   932→        [-1, 0],
+   933→        [0, 1],
+   934→        [0, -1],
+   935→      ]
+   936→      const options = dirs
+   937→        .map(([dx, dy]) => ({ tx: pos.tx + dx, ty: pos.ty + dy }))
+   938→        .filter((t) => this.isWalkable(t.tx, t.ty) && danger[this.idx(t.tx, t.ty)] === INF)
+   939→      if (options.length > 0) {
+   940→        this.setBotPath(b, [options[Math.floor(Math.random() * options.length)]])
+   941→      }
+   942→    }
+   943→  }
+   944→
+   945→  private moveBot(b: Entity, dt: number) {
+   946→    if (!b.alive) return
+   947→    // emergency reversal: target tile is about to explode while we walk to it
+   948→    if (b.moving && this.dangerCache) {
+   949→      const curSafe = this.dangerCache[this.idx(b.curTx, b.curTy)] === INF
+   950→      const tgtDanger = this.dangerCache[this.idx(b.tgtTx, b.tgtTy)]
+   951→      if (tgtDanger !== INF && tgtDanger <= 350 && curSafe) {
+   952→        const ttx = b.curTx
+   953→        const tty = b.curTy
+   954→        b.curTx = b.tgtTx
+   955→        b.curTy = b.tgtTy
+   956→        b.tgtTx = ttx
+   957→        b.tgtTy = tty
+   958→        b.path = []
+   959→        b.nextDecision = 0
+   960→      }
+   961→    }
+   962→    if (!b.moving) {
+   963→      this.stepBot(b)
+   964→      if (!b.moving) return
+   965→    }
+   966→    let remaining = (b.speed * dt) / 1000
+   967→    while (remaining > 0 && b.moving) {
+   968→      const cx = this.tileCenter(b.tgtTx)
+   969→      const cy = this.tileCenter(b.tgtTy)
+   970→      const d = Math.hypot(cx - b.x, cy - b.y)
+   971→      if (d <= remaining) {
+   972→        b.x = cx
+   973→        b.y = cy
+   974→        b.curTx = b.tgtTx
+   975→        b.curTy = b.tgtTy
+   976→        b.moving = false
+   977→        remaining -= d
+   978→        this.stepBot(b)
+   979→      } else {
+   980→        const k = remaining / d
+   981→        const prevX = b.x
+   982→        const prevY = b.y
+   983→        b.x += (cx - b.x) * k
+   984→        b.y += (cy - b.y) * k
+   985→        if (Math.abs(b.x - prevX) > Math.abs(b.y - prevY)) b.facing = b.x > prevX ? 'right' : 'left'
+   986→        else b.facing = b.y > prevY ? 'down' : 'up'
+   987→        remaining = 0
+   988→      }
+   989→    }
+   990→    b.animT += dt
+   991→  }
+   992→
+   993→  private updateBots(dt: number) {
+   994→    this.dangerCache = this.computeDanger()
+   995→    for (const b of this.bots) {
+   996→      if (!b.alive) continue
+   997→      if (this.now >= b.nextDecision) {
+   998→        b.nextDecision = this.now + Math.max(190, 330 - this.round * 18) + Math.random() * 80
+   999→        this.botThink(b)
+  1000→      }
+  1001→      this.moveBot(b, dt)
+  1002→    }
+  1003→  }
+  1004→
+  1005→  // -------------------------------------------------------------- particles
+  1006→
+  1007→  private spawnDebris(tx: number, ty: number) {
+  1008→    const cx = this.tileCenter(tx)
+  1009→    const cy = this.tileCenter(ty)
+  1010→    const colors = ['#a05a2c', '#7a4426', '#c97b4a', '#5a3018']
+  1011→    for (let i = 0; i < 10; i++) {
+  1012→      const angle = Math.random() * Math.PI * 2
+  1013→      const speed = 60 + Math.random() * 160
+  1014→      this.particles.push({
+  1015→        x: cx + (Math.random() - 0.5) * TILE * 0.6,
+  1016→        y: cy + (Math.random() - 0.5) * TILE * 0.6,
+  1017→        vx: Math.cos(angle) * speed,
+  1018→        vy: Math.sin(angle) * speed - 80,
+  1019→        life: 500 + Math.random() * 300,
+  1020→        maxLife: 800,
+  1021→        size: 3 + Math.random() * 5,
+  1022→        color: colors[Math.floor(Math.random() * colors.length)],
+  1023→        gravity: 640,
+  1024→      })
+  1025→    }
+  1026→  }
+  1027→
+  1028→  private updateParticles(dt: number) {
+  1029→    const dts = dt / 1000
+  1030→    for (const p of this.particles) {
+  1031→      p.life -= dt
+  1032→      p.vy += p.gravity * dts
+  1033→      p.x += p.vx * dts
+  1034→      p.y += p.vy * dts
+  1035→    }
+  1036→    this.particles = this.particles.filter((p) => p.life > 0)
+  1037→  }
+  1038→
+  1039→  // -------------------------------------------------------------------- hud
+  1040→
+  1041→  private countdownLabel(): string {
+  1042→    if (this.phase !== 'countdown') return ''
+  1043→    return this.countLabelFor(this.now - this.phaseStart)
+  1044→  }
+  1045→
+  1046→  /** классический обратный отсчёт: 3 → 2 → 1 → GO! */
+  1047→  private countLabelFor(t: number): string {
+  1048→    return t < COUNTDOWN_STEP_MS
+  1049→      ? '3'
+  1050→      : t < COUNTDOWN_STEP_MS * 2
+  1051→        ? '2'
+  1052→        : t < COUNTDOWN_STEP_MS * 3
+  1053→          ? '1'
+  1054→          : 'GO!'
+  1055→  }
+  1056→
+  1057→  private emitHud(force = false) {
+  1058→    const hud: HudState = {
+  1059→      score: this.score,
+  1060→      lives: this.lives,
+  1061→      round: this.round,
+  1062→      timeLeft: Math.ceil(this.timeLeft),
+  1063→      bombsActive: this.player.bombsActive,
+  1064→      maxBombs: this.player.maxBombs,
+  1065→      range: this.player.range,
+  1066→      speedLevel: this.speedLevel,
+  1067→      boostLeftMs: Math.max(0, Math.ceil((this.player.boostUntil - this.now) / 100) * 100),
+  1068→      phase: this.phase,
+  1069→      countdownLabel: this.countdownLabel(),
+  1070→      botsLeft: this.bots.filter((b) => b.alive).length,
+  1071→      paused: this.paused,
+  1072→    }
+  1073→    const key = JSON.stringify(hud)
+  1074→    if (force || key !== this.lastHudKey) {
+  1075→      this.lastHudKey = key
+  1076→      this.cb.onHud(hud)
+  1077→    }
+  1078→  }
+  1079→}
+  1080→

@@ -1,0 +1,28 @@
+# — зависимости и артефакты сборки (создаются внутри образа) —
+node_modules
+.next
+db
+tsconfig.tsbuildinfo
+
+# — локальные секреты и логи —
+.env
+*.log
+dev.log
+server.log
+
+# — git —
+.git
+.gitignore
+
+# — файлы, не нужные внутри образа —
+Dockerfile
+.dockerignore
+README.md
+worklog.md
+Caddyfile
+
+# — служебные папки окружения разработки —
+skills
+tool-results
+upload
+mini-services
